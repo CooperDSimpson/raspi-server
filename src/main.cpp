@@ -1,9 +1,10 @@
-
-#include <arpa/inet.h>
+#include <arpa/ifnet.h>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -34,8 +35,9 @@ struct SystemStats {
 };
 
 SystemStats stats;
+std::mutex statsMutex;
 
-// Read CPU temperature
+// CPU temperature
 double getTemperature() {
   std::ifstream file("/sys/class/thermal/thermal_zone0/temp");
 
@@ -47,7 +49,7 @@ double getTemperature() {
   return temp / 1000.0;
 }
 
-// Read system uptime
+// System uptime
 double getUptime() {
   std::ifstream file("/proc/uptime");
 
@@ -59,7 +61,7 @@ double getUptime() {
   return uptime;
 }
 
-// Read CPU usage
+// CPU usage
 double getCpuUsage() {
   static unsigned long long previousIdle = 0;
   static unsigned long long previousTotal = 0;
@@ -67,8 +69,8 @@ double getCpuUsage() {
   std::ifstream file("/proc/stat");
 
   std::string cpu;
-  unsigned long long user, nice, system, idle, iowait;
-  unsigned long long irq, softirq, steal;
+  unsigned long long user, nice, system, idle;
+  unsigned long long iowait, irq, softirq, steal;
 
   file >> cpu >> user >> nice >> system >> idle >> iowait >> irq >> softirq >>
       steal;
@@ -90,8 +92,8 @@ double getCpuUsage() {
   return 100.0 * (totalDiff - idleDiff) / totalDiff;
 }
 
-// Read memory information
-void getMemory() {
+// Memory usage
+void getMemory(SystemStats &data) {
   std::ifstream file("/proc/meminfo");
 
   std::string label;
@@ -109,58 +111,65 @@ void getMemory() {
       available = value;
   }
 
-  stats.totalMemory = total / 1024;
-  stats.usedMemory = (total - available) / 1024;
+  data.totalMemory = total / 1024;
+  data.usedMemory = (total - available) / 1024;
 }
 
-// Read disk usage
-void getDisk() {
+// Disk usage
+void getDisk(SystemStats &data) {
   struct statvfs disk{};
 
   if (statvfs("/", &disk) != 0)
     return;
 
-  stats.diskTotal = static_cast<double>(disk.f_blocks) * disk.f_frsize /
-                    (1024.0 * 1024.0 * 1024.0);
+  data.diskTotal = static_cast<double>(disk.f_blocks) * disk.f_frsize /
+                   (1024.0 * 1024.0 * 1024.0);
 
-  stats.diskUsed = static_cast<double>(disk.f_blocks - disk.f_bfree) *
-                   disk.f_frsize / (1024.0 * 1024.0 * 1024.0);
+  data.diskUsed = static_cast<double>(disk.f_blocks - disk.f_bfree) *
+                  disk.f_frsize / (1024.0 * 1024.0 * 1024.0);
 }
 
-// Read system load
-void getLoad() {
+// Load averages
+void getLoad(SystemStats &data) {
   std::ifstream file("/proc/loadavg");
 
   if (file)
-    file >> stats.load1 >> stats.load5 >> stats.load15;
+    file >> data.load1 >> data.load5 >> data.load15;
 }
 
-// Read hostname
-void getHostname() {
+// Hostname
+void getHostname(SystemStats &data) {
   char hostname[256]{};
 
   if (gethostname(hostname, sizeof(hostname)) == 0)
-    stats.hostname = hostname;
+    data.hostname = hostname;
 }
 
-// Collect all system information
+// Update all statistics
 void updateStats() {
-  stats.temperature = getTemperature();
-  stats.uptime = getUptime();
-  stats.cpuUsage = getCpuUsage();
+  SystemStats updated;
 
-  getMemory();
-  getDisk();
-  getLoad();
-  getHostname();
+  updated.temperature = getTemperature();
+  updated.uptime = getUptime();
+  updated.cpuUsage = getCpuUsage();
+
+  getMemory(updated);
+  getDisk(updated);
+  getLoad(updated);
+  getHostname(updated);
 
   auto now =
       std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
-  stats.updated = std::ctime(&now);
+  updated.updated = std::ctime(&now);
 
-  if (!stats.updated.empty())
-    stats.updated.pop_back();
+  if (!updated.updated.empty())
+    updated.updated.pop_back();
+
+  {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    stats = updated;
+  }
 
   std::cout << "System statistics updated" << std::endl;
 }
@@ -175,44 +184,248 @@ std::string formatUptime(double seconds) {
          std::to_string(minutes) + "m";
 }
 
-// Generate HTTP response
-std::string getResponse() {
+// Generate plain-text statistics
+std::string getStats() {
+  SystemStats data;
+
+  {
+    std::lock_guard<std::mutex> lock(statsMutex);
+    data = stats;
+  }
+
   std::ostringstream body;
 
   body << "Raspberry Pi System Monitor\n"
        << "===========================\n\n"
 
-       << "Hostname: " << stats.hostname << "\n"
-       << "Uptime: " << formatUptime(stats.uptime) << "\n"
-       << "Updated: " << stats.updated << "\n\n"
+       << "Hostname: " << data.hostname << "\n"
+       << "Uptime: " << formatUptime(data.uptime) << "\n"
+       << "Updated: " << data.updated << "\n\n"
 
        << "CPU\n"
-       << "Temperature: " << stats.temperature << " C\n"
-       << "Usage: " << stats.cpuUsage << "%\n\n"
+       << "Temperature: " << data.temperature << " C\n"
+       << "Usage: " << data.cpuUsage << "%\n\n"
 
        << "Memory\n"
-       << "Used: " << stats.usedMemory << " MB\n"
-       << "Total: " << stats.totalMemory << " MB\n\n"
+       << "Used: " << data.usedMemory << " MB\n"
+       << "Total: " << data.totalMemory << " MB\n\n"
 
        << "Disk\n"
-       << "Used: " << stats.diskUsed << " GB\n"
-       << "Total: " << stats.diskTotal << " GB\n\n"
+       << "Used: " << data.diskUsed << " GB\n"
+       << "Total: " << data.diskTotal << " GB\n\n"
 
        << "Load Average\n"
-       << "1 min: " << stats.load1 << "\n"
-       << "5 min: " << stats.load5 << "\n"
-       << "15 min: " << stats.load15 << "\n";
+       << "1 min: " << data.load1 << "\n"
+       << "5 min: " << data.load5 << "\n"
+       << "15 min: " << data.load15 << "\n";
 
-  std::string content = body.str();
+  return body.str();
+}
 
-  return "HTTP/1.1 200 OK\r\n"
-         "Content-Type: text/plain; charset=utf-8\r\n"
-         "Content-Length: " +
-         std::to_string(content.size()) +
-         "\r\n"
-         "Connection: close\r\n"
-         "\r\n" +
-         content;
+// Generate HTML dashboard
+std::string getDashboard() {
+  return R"(
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Raspberry Pi Monitor</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #111;
+            color: #eee;
+            font-family: monospace;
+            margin: 0;
+            padding: 30px;
+        }
+
+        h1 {
+            color: #80cbc4;
+        }
+
+        h2 {
+            color: #80cbc4;
+            font-size: 16px;
+        }
+
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 15px;
+            max-width: 1000px;
+        }
+
+        .card {
+            background: #1e1e1e;
+            padding: 20px;
+            border-radius: 8px;
+            border: 1px solid #333;
+        }
+
+        .value {
+            font-size: 28px;
+            margin-top: 12px;
+            color: #fff;
+        }
+
+        .label {
+            color: #888;
+        }
+
+        .footer {
+            color: #777;
+            margin-top: 25px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <h1>Raspberry Pi Monitor</h1>
+    <p id="hostname">Connecting...</p>
+
+    <div class="grid">
+
+        <div class="card">
+            <h2>CPU Temperature</h2>
+            <div class="value" id="temperature">--</div>
+        </div>
+
+        <div class="card">
+            <h2>CPU Usage</h2>
+            <div class="value" id="cpu">--</div>
+        </div>
+
+        <div class="card">
+            <h2>Memory</h2>
+            <div class="value" id="memory">--</div>
+            <div class="label" id="memoryTotal"></div>
+        </div>
+
+        <div class="card">
+            <h2>Disk Usage</h2>
+            <div class="value" id="disk">--</div>
+            <div class="label" id="diskTotal"></div>
+        </div>
+
+        <div class="card">
+            <h2>Uptime</h2>
+            <div class="value" id="uptime">--</div>
+        </div>
+
+        <div class="card">
+            <h2>Load Average</h2>
+            <div class="value" id="load">--</div>
+            <div class="label">1 / 5 / 15 minutes</div>
+        </div>
+
+    </div>
+
+    <p class="footer">
+        Last updated: <span id="updated">--</span>
+        <br>
+        Refresh interval: 5 seconds
+        <br>
+        Connection: <span id="connection">Connecting...</span>
+    </p>
+
+    <script>
+        async function update() {
+            const connection = document.getElementById("connection");
+
+            try {
+                const response = await fetch("/stats");
+
+                if (!response.ok)
+                    throw new Error("HTTP " + response.status);
+
+                const text = await response.text();
+
+                const values = {};
+
+                text.split("\n").forEach(line => {
+                    const index = line.indexOf(":");
+
+                    if (index === -1)
+                        return;
+
+                    const key = line.substring(0, index).trim();
+                    const value = line.substring(index + 1).trim();
+
+                    values[key] = value;
+                });
+
+                document.getElementById("hostname").textContent =
+                    values["Hostname"] || "--";
+
+                document.getElementById("temperature").textContent =
+                    values["Temperature"] || "--";
+
+                document.getElementById("cpu").textContent =
+                    values["Usage"] || "--";
+
+                document.getElementById("memory").textContent =
+                    values["Used"] || "--";
+
+                document.getElementById("memoryTotal").textContent =
+                    "Total: " + (values["Total"] || "--");
+
+                document.getElementById("disk").textContent =
+                    values["Used"] || "--";
+
+                document.getElementById("diskTotal").textContent =
+                    "Total: " + (values["Total"] || "--");
+
+                document.getElementById("uptime").textContent =
+                    values["Uptime"] || "--";
+
+                document.getElementById("load").textContent =
+                    values["1 min"] + " / " +
+                    values["5 min"] + " / " +
+                    values["15 min"];
+
+                document.getElementById("updated").textContent =
+                    values["Updated"] || "--";
+
+                connection.textContent = "Connected";
+                connection.style.color = "#80cbc4";
+
+            } catch (error) {
+                connection.textContent = "Disconnected";
+                connection.style.color = "#ff6666";
+            }
+        }
+
+        update();
+        setInterval(update, 5000);
+    </script>
+
+</body>
+</html>
+)";
+}
+
+// Send HTTP response
+void sendResponse(int client, const std::string &content,
+                  const std::string &contentType) {
+  std::string response = "HTTP/1.1 200 OK\r\n"
+                         "Content-Type: " +
+                         contentType +
+                         "\r\n"
+                         "Content-Length: " +
+                         std::to_string(content.size()) +
+                         "\r\n"
+                         "Connection: close\r\n"
+                         "\r\n" +
+                         content;
+
+  send(client, response.c_str(), response.size(), MSG_NOSIGNAL);
 }
 
 int main() {
@@ -264,11 +477,25 @@ int main() {
       continue;
 
     char buffer[1024]{};
-    recv(client, buffer, sizeof(buffer), 0);
 
-    std::string response = getResponse();
+    ssize_t received = recv(client, buffer, sizeof(buffer) - 1, 0);
 
-    send(client, response.c_str(), response.size(), 0);
+    if (received > 0) {
+      std::string request(buffer, received);
+
+      if (request.rfind("GET /stats ", 0) == 0) {
+        sendResponse(client, getStats(), "text/plain; charset=utf-8");
+      } else if (request.rfind("GET / ", 0) == 0 ||
+                 request.rfind("GET / HTTP", 0) == 0) {
+        sendResponse(client, getDashboard(), "text/html; charset=utf-8");
+      } else {
+        std::string response = "HTTP/1.1 404 Not Found\r\n"
+                               "Content-Length: 0\r\n"
+                               "Connection: close\r\n\r\n";
+
+        send(client, response.c_str(), response.size(), MSG_NOSIGNAL);
+      }
+    }
 
     close(client);
   }
