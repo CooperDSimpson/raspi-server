@@ -223,6 +223,7 @@ std::string getStats() {
 }
 
 // Generate HTML dashboard
+
 std::string getDashboard() {
   return R"(
 <!DOCTYPE html>
@@ -250,8 +251,8 @@ std::string getDashboard() {
         }
 
         h2 {
-            color: #80cbc4;
-            font-size: 16px;
+            font-size: 15px;
+            color: #aaa;
         }
 
         .grid {
@@ -266,21 +267,52 @@ std::string getDashboard() {
             padding: 20px;
             border-radius: 8px;
             border: 1px solid #333;
+            border-left: 4px solid #555;
+            transition: border-color 0.3s;
         }
 
         .value {
             font-size: 28px;
             margin-top: 12px;
-            color: #fff;
+            transition: color 0.3s;
         }
 
         .label {
             color: #888;
+            margin-top: 8px;
+        }
+
+        .healthy {
+            color: #4ade80;
+            border-left-color: #4ade80;
+        }
+
+        .warning {
+            color: #facc15;
+            border-left-color: #facc15;
+        }
+
+        .critical {
+            color: #f87171;
+            border-left-color: #f87171;
+        }
+
+        .neutral {
+            color: #aaa;
+            border-left-color: #555;
         }
 
         .footer {
             color: #777;
             margin-top: 25px;
+        }
+
+        .status {
+            display: inline-block;
+            padding: 5px 10px;
+            border-radius: 5px;
+            background: #222;
+            margin-top: 10px;
         }
     </style>
 </head>
@@ -292,37 +324,43 @@ std::string getDashboard() {
 
     <div class="grid">
 
-        <div class="card">
+        <div class="card" id="temperatureCard">
             <h2>CPU Temperature</h2>
             <div class="value" id="temperature">--</div>
+            <div class="label" id="temperatureStatus">Waiting...</div>
         </div>
 
-        <div class="card">
+        <div class="card" id="cpuCard">
             <h2>CPU Usage</h2>
             <div class="value" id="cpu">--</div>
+            <div class="label" id="cpuStatus">Waiting...</div>
         </div>
 
-        <div class="card">
-            <h2>Memory</h2>
+        <div class="card" id="memoryCard">
+            <h2>Memory Usage</h2>
             <div class="value" id="memory">--</div>
             <div class="label" id="memoryTotal"></div>
+            <div class="label" id="memoryStatus">Waiting...</div>
         </div>
 
-        <div class="card">
+        <div class="card" id="diskCard">
             <h2>Disk Usage</h2>
             <div class="value" id="disk">--</div>
             <div class="label" id="diskTotal"></div>
+            <div class="label" id="diskStatus">Waiting...</div>
         </div>
 
-        <div class="card">
-            <h2>Uptime</h2>
+        <div class="card neutral" id="uptimeCard">
+            <h2>System Uptime</h2>
             <div class="value" id="uptime">--</div>
+            <div class="label">Time since last boot</div>
         </div>
 
-        <div class="card">
+        <div class="card" id="loadCard">
             <h2>Load Average</h2>
             <div class="value" id="load">--</div>
             <div class="label">1 / 5 / 15 minutes</div>
+            <div class="label" id="loadStatus">Waiting...</div>
         </div>
 
     </div>
@@ -332,21 +370,50 @@ std::string getDashboard() {
         <br>
         Refresh interval: 5 seconds
         <br>
-        Connection: <span id="connection">Connecting...</span>
+        Connection:
+        <span id="connection" class="status">Connecting...</span>
     </p>
 
     <script>
+        function setHealth(cardId, valueId, statusId, level, message) {
+            const card = document.getElementById(cardId);
+            const value = document.getElementById(valueId);
+            const status = document.getElementById(statusId);
+
+            card.classList.remove("healthy", "warning", "critical", "neutral");
+            value.classList.remove("healthy", "warning", "critical", "neutral");
+
+            card.classList.add(level);
+            value.classList.add(level);
+
+            status.textContent = message;
+        }
+
+        function classify(value, warning, critical) {
+            if (!Number.isFinite(value))
+                return ["neutral", "Unavailable"];
+
+            if (value >= critical)
+                return ["critical", "Critical"];
+
+            if (value >= warning)
+                return ["warning", "Elevated"];
+
+            return ["healthy", "Healthy"];
+        }
+
         async function update() {
             const connection = document.getElementById("connection");
 
             try {
-                const response = await fetch("/stats");
+                const response = await fetch("/stats", {
+                    cache: "no-store"
+                });
 
                 if (!response.ok)
                     throw new Error("HTTP " + response.status);
 
                 const text = await response.text();
-
                 const values = {};
 
                 text.split("\n").forEach(line => {
@@ -355,50 +422,82 @@ std::string getDashboard() {
                     if (index === -1)
                         return;
 
-                    const key = line.substring(0, index).trim();
-                    const value = line.substring(index + 1).trim();
-
-                    values[key] = value;
+                    values[line.substring(0, index).trim()] =
+                        line.substring(index + 1).trim();
                 });
 
                 document.getElementById("hostname").textContent =
                     values["Hostname"] || "--";
 
+                const temperature = parseFloat(values["Temperature"]);
+                const cpu = parseFloat(values["Usage"]);
+
+                const memoryUsed = parseFloat(values["Used"]);
+                const memoryTotal = parseFloat(values["Total"]);
+
+                // Note: The current text format uses duplicate
+                // Used/Total labels for memory and disk.
+                // This parser is replaced with JSON in a future version.
+
+                const uptime = values["Uptime"];
+
+                const load1 = parseFloat(values["1 min"]);
+                const load5 = parseFloat(values["5 min"]);
+                const load15 = parseFloat(values["15 min"]);
+
+                // Temperature
                 document.getElementById("temperature").textContent =
-                    values["Temperature"] || "--";
+                    Number.isFinite(temperature) ? temperature.toFixed(1) + " °C" : "--";
 
+                let health = classify(temperature, 60, 75);
+
+                setHealth("temperatureCard", "temperature",
+                    "temperatureStatus", health[0], health[1]);
+
+                // CPU
                 document.getElementById("cpu").textContent =
-                    values["Usage"] || "--";
+                    Number.isFinite(cpu) ? cpu.toFixed(1) + "%" : "--";
 
+                health = classify(cpu, 70, 90);
+
+                setHealth("cpuCard", "cpu", "cpuStatus",
+                    health[0], health[1]);
+
+                // Memory
                 document.getElementById("memory").textContent =
-                    values["Used"] || "--";
+                    Number.isFinite(memoryUsed) ? memoryUsed + " MB" : "--";
 
                 document.getElementById("memoryTotal").textContent =
                     "Total: " + (values["Total"] || "--");
 
-                document.getElementById("disk").textContent =
-                    values["Used"] || "--";
+                // Disk and memory currently share text labels.
+                // Their individual percentages require distinct fields.
 
-                document.getElementById("diskTotal").textContent =
-                    "Total: " + (values["Total"] || "--");
-
+                // Uptime
                 document.getElementById("uptime").textContent =
-                    values["Uptime"] || "--";
+                    uptime || "--";
 
+                // Load average
                 document.getElementById("load").textContent =
-                    values["1 min"] + " / " +
-                    values["5 min"] + " / " +
-                    values["15 min"];
+                    [load1, load5, load15].map(v =>
+                        Number.isFinite(v) ? v.toFixed(2) : "--"
+                    ).join(" / ");
+
+                // Load is assessed relative to the Pi's 4 CPU cores.
+                health = classify(load1, 3, 4);
+
+                setHealth("loadCard", "load", "loadStatus",
+                    health[0], health[1]);
 
                 document.getElementById("updated").textContent =
                     values["Updated"] || "--";
 
                 connection.textContent = "Connected";
-                connection.style.color = "#80cbc4";
+                connection.style.color = "#4ade80";
 
             } catch (error) {
                 connection.textContent = "Disconnected";
-                connection.style.color = "#ff6666";
+                connection.style.color = "#f87171";
             }
         }
 
