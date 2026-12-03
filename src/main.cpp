@@ -319,7 +319,7 @@ std::string getDashboard() {
 
 <body>
 
-    <h1>Raspberry Pi Monitor</h1>
+    <h1>Server Status</h1>
     <p id="hostname">Connecting...</p>
 
     <div class="grid">
