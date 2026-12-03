@@ -47,7 +47,7 @@ int main() {
     char buffer[1024]{};
     recv(client, buffer, sizeof(buffer), 0);
 
-    std::string body = "Heartbeat OK\n";
+    std::string body = "Heartbeat OK (:\n";
 
     std::string response = "HTTP/1.1 200 OK\r\n"
                            "Content-Type: text/plain\r\n"
